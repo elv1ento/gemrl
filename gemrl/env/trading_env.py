@@ -3,6 +3,7 @@ import numpy as np
 from gymnasium import spaces
 from typing import Optional
 import logging
+import time
 
 from ..connector.binance_client import BinanceConnector
 from ..features.microstructure import MicrostructureAnalyzer
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 class TradingEnv(gym.Env):
     metadata = {'render.modes': ['human']}
 
-    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0):
+    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0, max_steps: int = 10000, step_interval: float = 0.1):
         super(TradingEnv, self).__init__()
         
         self.connector = connector
@@ -35,7 +36,8 @@ class TradingEnv(gym.Env):
         self.obs_dim = (self.depth_level * 4) + 3 + 5
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32)
         
-        self.max_steps = 10000
+        self.max_steps = max_steps
+        self.step_interval = step_interval
         self.current_step = 0
 
     def reset(self, seed=None, options=None):
@@ -52,6 +54,10 @@ class TradingEnv(gym.Env):
         return self._get_observation(), {}
 
     def step(self, action):
+        # Throttle to match market frequency
+        if self.step_interval > 0:
+            time.sleep(self.step_interval)
+            
         self.current_step += 1
         
         # Get current market price (mid price for simplicity, or best bid/ask for execution)

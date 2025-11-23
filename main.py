@@ -14,36 +14,48 @@ logger = logging.getLogger(__name__)
 def main():
     symbol = "CAKEUSDT"
     
+    # Configuration for Battle Test
+    DURATION_HOURS = 6
+    STEP_INTERVAL = 0.1 # 10 Hz
+    TOTAL_SECONDS = DURATION_HOURS * 3600
+    TOTAL_STEPS = int(TOTAL_SECONDS / STEP_INTERVAL)
+    
+    logger.info(f"Starting {DURATION_HOURS}-hour Battle Test.")
+    logger.info(f"Step Interval: {STEP_INTERVAL}s, Total Steps: {TOTAL_STEPS}")
+
     # Initialize Connector
-    logger.info(f"Initializing Binance Connector for {symbol}...")
-    connector = BinanceConnector(symbol=symbol)
+    logger.info("Initializing Binance Connector for CAKEUSDT...")
+    connector = BinanceConnector(symbol="CAKEUSDT")
     connector.start()
     
-    # Wait for data to be ready
-    logger.info("Waiting for Order Book data...")
-    while not connector.orderbook.ready:
-        time.sleep(1)
-    logger.info("Order Book ready!")
-    
-    # Initialize Environment
-    env = TradingEnv(connector=connector)
-    
-    # Initialize Agent
-    logger.info("Initializing PPO Agent...")
-    model = PPO("MlpPolicy", env, verbose=1, learning_rate=0.0003, n_steps=2048)
-    
-    # Train
-    logger.info("Starting Training Loop (Real-time)...")
     try:
-        # Train for 10,000 steps (this will take time as it's bound by real-time data/processing)
-        model.learn(total_timesteps=20000)
+        # Wait for data
+        logger.info("Waiting for Order Book data...")
+        while not connector.orderbook.ready:
+            time.sleep(1)
+        logger.info("Order Book ready!")
         
-        # Save model
-        model.save("ppo_cakeusdt_v1")
+        # Initialize Environment
+        env = TradingEnv(connector=connector, max_steps=TOTAL_STEPS, step_interval=STEP_INTERVAL)
+        
+        # Initialize Agent
+        logger.info("Initializing PPO Agent...")
+        model = PPO("MlpPolicy", env, verbose=1, tensorboard_log="./logs/battle_test/")
+        
+        # Train
+        logger.info("Starting Training Loop (Real-time)...")
+        model.learn(total_timesteps=TOTAL_STEPS)
+        
+        # Save Model
+        model.save("ppo_gemrl_battle_test")
         logger.info("Model saved.")
         
     except KeyboardInterrupt:
-        logger.info("Training interrupted by user.")
+        logger.info("Interrupted by user.")
+        model.save("ppo_gemrl_interrupted")
+    except Exception as e:
+        logger.error(f"An error occurred: {e}")
+        model.save("ppo_gemrl_error")
     finally:
         connector.stop()
         logger.info("Connector stopped.")
