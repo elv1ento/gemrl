@@ -5,6 +5,7 @@ from typing import Optional
 import logging
 
 from ..connector.binance_client import BinanceConnector
+from ..features.microstructure import MicrostructureAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +16,7 @@ class TradingEnv(gym.Env):
         super(TradingEnv, self).__init__()
         
         self.connector = connector
+        self.microstructure = MicrostructureAnalyzer(connector.orderbook, connector.trade_buffer)
         self.initial_balance = initial_balance
         self.balance = initial_balance
         self.position = 0.0 # Positive for Long, Negative for Short
@@ -23,10 +25,13 @@ class TradingEnv(gym.Env):
         # Action Space: 0: Hold, 1: Buy (Long), 2: Sell (Short), 3: Close
         self.action_space = spaces.Discrete(4)
         
-        # Observation Space: Top 20 bids (P, Q) + Top 20 asks (P, Q) + [Position, Balance, UnrealizedPnL]
-        # 20 * 2 * 2 = 80 features + 3 = 83
+        # Observation Space: 
+        # Top 20 bids (P, Q) + Top 20 asks (P, Q) = 80
+        # Account: [Position, Balance, UnrealizedPnL] = 3
+        # Microstructure: [OFI, BidGini, AskGini] = 3
+        # Total = 86
         self.depth_level = 20
-        self.obs_dim = (self.depth_level * 4) + 3
+        self.obs_dim = (self.depth_level * 4) + 3 + 3
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32)
         
         self.max_steps = 10000
@@ -118,9 +123,14 @@ class TradingEnv(gym.Env):
         mid_price = self.connector.orderbook.get_mid_price() or 0
         unrealized_pnl = (mid_price - self.entry_price) * self.position if self.position != 0 else 0
         
+        # Microstructure Features
+        ofi = self.microstructure.get_order_flow_imbalance(window_ms=1000)
+        bid_gini, ask_gini = self.microstructure.get_liquidity_density()
+        
         state = np.concatenate([
             bids_flat, 
             asks_flat, 
-            np.array([self.position, self.balance, unrealized_pnl])
+            np.array([self.position, self.balance, unrealized_pnl]),
+            np.array([ofi, bid_gini, ask_gini])
         ])
         return state.astype(np.float32)

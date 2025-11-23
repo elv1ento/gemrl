@@ -5,6 +5,7 @@ import threading
 import websockets
 from typing import Optional
 from ..core.orderbook import OrderBook
+from ..core.trade_buffer import TradeBuffer
 from binance.client import Client
 
 logger = logging.getLogger(__name__)
@@ -12,9 +13,13 @@ logger = logging.getLogger(__name__)
 class SimpleBinanceConnector:
     def __init__(self, symbol: str, api_key: str = None, api_secret: str = None):
         self.symbol = symbol.upper()
-        self.ws_url = f"wss://fstream.binance.com/ws/{self.symbol.lower()}@depth"
+        # Combined stream url
+        stream_depth = f"{self.symbol.lower()}@depth"
+        stream_trade = f"{self.symbol.lower()}@aggTrade"
+        self.ws_url = f"wss://fstream.binance.com/stream?streams={stream_depth}/{stream_trade}"
         
         self.orderbook = OrderBook(self.symbol)
+        self.trade_buffer = TradeBuffer(maxlen=5000)
         self.client = Client(api_key, api_secret)
         
         self.loop = asyncio.new_event_loop()
@@ -61,9 +66,20 @@ class SimpleBinanceConnector:
                     logger.info("Connected!")
                     while self.running:
                         msg = await websocket.recv()
-                        data = json.loads(msg)
-                        if data.get('e') == 'depthUpdate':
+                        payload = json.loads(msg)
+                        
+                        # Combined stream format: {"stream": "...", "data": {...}}
+                        stream_name = payload.get('stream')
+                        data = payload.get('data')
+                        
+                        if not data:
+                            continue
+                            
+                        if 'depth' in stream_name:
                             self.orderbook.apply_update(data)
+                        elif 'aggTrade' in stream_name:
+                            self.trade_buffer.add_trade(data)
+                            
                 except websockets.ConnectionClosed:
                     logger.warning("Connection closed, reconnecting...")
                     if not self.running:
