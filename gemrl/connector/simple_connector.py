@@ -22,9 +22,14 @@ class SimpleBinanceConnector:
         self.trade_buffer = TradeBuffer(maxlen=5000)
         self.client = Client(api_key, api_secret)
         
+        self.analyzer = None # MicrostructureAnalyzer
+        
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.running = False
+
+    def set_analyzer(self, analyzer):
+        self.analyzer = analyzer
 
     def start(self):
         self.running = True
@@ -76,8 +81,12 @@ class SimpleBinanceConnector:
                             continue
                             
                         if 'depth' in stream_name:
+                            if self.analyzer:
+                                self.analyzer.on_depth_update(data, self.orderbook)
                             self.orderbook.apply_update(data)
                         elif 'aggTrade' in stream_name:
+                            if self.analyzer:
+                                self.analyzer.on_trade(data)
                             self.trade_buffer.add_trade(data)
                             
                 except websockets.ConnectionClosed:

@@ -17,6 +17,7 @@ class TradingEnv(gym.Env):
         
         self.connector = connector
         self.microstructure = MicrostructureAnalyzer()
+        self.connector.set_analyzer(self.microstructure)
         self.initial_balance = initial_balance
         self.balance = initial_balance
         self.position = 0.0 # Positive for Long, Negative for Short
