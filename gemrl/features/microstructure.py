@@ -1,7 +1,6 @@
 import numpy as np
-from collections import deque
+from collections import deque, defaultdict
 from typing import Dict, List, Tuple, Optional
-import time
 import threading
 from ..core.orderbook import OrderBook
 
@@ -10,58 +9,63 @@ class MicrostructureAnalyzer:
         self.lock = threading.Lock()
         
         # Buffers for Spoofing Detection (Window: 1000ms)
-        self.window_ns = 1_000_000_000 # 1 second in nanoseconds (if using ns timestamps) or ms
-        # Binance timestamps are ms.
         self.window_ms = 1000
         
-        # Stores (timestamp, qty)
-        self.bid_reductions = deque() 
-        self.ask_reductions = deque()
+        # Spoofing: Track cancellations per price level
+        # (timestamp, price, qty_delta)
+        self.bid_cancellations = deque() 
+        self.ask_cancellations = deque()
         
-        # Stores (timestamp, qty)
-        self.bid_trades = deque() # Sells hitting bids
-        self.ask_trades = deque() # Buys hitting asks
+        # Iceberg: Track replenishment per price level
+        # Price -> {'replenish_count': int, 'total_volume': float, 'last_qty': float}
+        self.bid_levels = defaultdict(lambda: {'replenish_count': 0, 'total_volume': 0.0, 'last_qty': 0.0})
+        self.ask_levels = defaultdict(lambda: {'replenish_count': 0, 'total_volume': 0.0, 'last_qty': 0.0})
+        
+        # Trades for correlation
+        self.trades = deque() # (timestamp, price, qty, is_buyer_maker)
         
     def on_depth_update(self, update: Dict, current_book: OrderBook):
         """
-        Process depth update to detect cancellations.
+        Process depth update to detect cancellations and icebergs.
         MUST be called BEFORE the update is applied to the OrderBook.
         """
         with self.lock:
             ts = update['E']
             
-            # We only care about updates near the BBO to save time/noise
-            # Get current BBO
-            best_bid = max(current_book.bids.keys()) if current_book.bids else 0
-            best_ask = min(current_book.asks.keys()) if current_book.asks else float('inf')
-            
-            # Threshold: 0.1% from BBO
-            bid_threshold = best_bid * 0.999
-            ask_threshold = best_ask * 1.001
-            
             # Analyze Bids
             for p_str, q_str in update['b']:
                 p = float(p_str)
-                if p < bid_threshold: continue
-                
                 new_q = float(q_str)
                 old_q = current_book.bids.get(p, 0.0)
                 
+                # Spoofing: Large reduction without trade (approximate check later)
                 if new_q < old_q:
                     reduction = old_q - new_q
-                    self.bid_reductions.append((ts, reduction))
+                    self.bid_cancellations.append((ts, p, reduction))
+                
+                # Iceberg: Replenishment (Increase after being hit)
+                # Ideally we check if it was hit recently. For now, simple replenishment count.
+                if new_q > old_q and old_q > 0:
+                    self.bid_levels[p]['replenish_count'] += 1
+                    self.bid_levels[p]['total_volume'] += (new_q - old_q)
+                
+                self.bid_levels[p]['last_qty'] = new_q
 
             # Analyze Asks
             for p_str, q_str in update['a']:
                 p = float(p_str)
-                if p > ask_threshold: continue
-                
                 new_q = float(q_str)
                 old_q = current_book.asks.get(p, 0.0)
                 
                 if new_q < old_q:
                     reduction = old_q - new_q
-                    self.ask_reductions.append((ts, reduction))
+                    self.ask_cancellations.append((ts, p, reduction))
+                    
+                if new_q > old_q and old_q > 0:
+                    self.ask_levels[p]['replenish_count'] += 1
+                    self.ask_levels[p]['total_volume'] += (new_q - old_q)
+                    
+                self.ask_levels[p]['last_qty'] = new_q
                     
             self._cleanup(ts)
 
@@ -71,29 +75,22 @@ class MicrostructureAnalyzer:
         """
         with self.lock:
             ts = trade['T']
+            price = float(trade['p'])
             qty = float(trade['q'])
             is_buyer_maker = trade['m']
             
-            if is_buyer_maker:
-                # Buyer is maker -> Seller is taker -> Hits Bid
-                self.bid_trades.append((ts, qty))
-            else:
-                # Buyer is taker -> Hits Ask
-                self.ask_trades.append((ts, qty))
-                
+            self.trades.append((ts, price, qty, is_buyer_maker))
             self._cleanup(ts)
 
     def _cleanup(self, current_ts: int):
         cutoff = current_ts - self.window_ms
         
-        while self.bid_reductions and self.bid_reductions[0][0] < cutoff:
-            self.bid_reductions.popleft()
-        while self.ask_reductions and self.ask_reductions[0][0] < cutoff:
-            self.ask_reductions.popleft()
-        while self.bid_trades and self.bid_trades[0][0] < cutoff:
-            self.bid_trades.popleft()
-        while self.ask_trades and self.ask_trades[0][0] < cutoff:
-            self.ask_trades.popleft()
+        while self.bid_cancellations and self.bid_cancellations[0][0] < cutoff:
+            self.bid_cancellations.popleft()
+        while self.ask_cancellations and self.ask_cancellations[0][0] < cutoff:
+            self.ask_cancellations.popleft()
+        while self.trades and self.trades[0][0] < cutoff:
+            self.trades.popleft()
 
     def calculate_features(self, orderbook: OrderBook, trade_buffer_list: List[Dict]) -> np.ndarray:
         """
@@ -111,34 +108,29 @@ class MicrostructureAnalyzer:
             bid_gini = self._gini(bids[:, 1]) if len(bids) > 0 else 0.0
             ask_gini = self._gini(asks[:, 1]) if len(asks) > 0 else 0.0
             
-            # 3. Spoofing Indicator
-            # Cancelled Vol = Reduction - Trade Vol
-            total_bid_reduction = sum(x[1] for x in self.bid_reductions)
-            total_ask_reduction = sum(x[1] for x in self.ask_reductions)
+            # 3. Spoofing Indicator (Price-Specific)
+            # We check if cancellations happened at the SAME price as trades or not.
+            # Actually, Spoofing is cancellation WITHOUT trade.
+            # So we sum cancellations at prices that had NO trades in the window.
             
-            total_bid_trade = sum(x[1] for x in self.bid_trades)
-            total_ask_trade = sum(x[1] for x in self.ask_trades)
+            traded_prices = set(t[1] for t in self.trades)
             
-            bid_cancel = max(0, total_bid_reduction - total_bid_trade)
-            ask_cancel = max(0, total_ask_reduction - total_ask_trade)
+            bid_spoof_vol = sum(c[2] for c in self.bid_cancellations if c[1] not in traded_prices)
+            ask_spoof_vol = sum(c[2] for c in self.ask_cancellations if c[1] not in traded_prices)
             
-            # Ratio of Cancelled / (Traded + Cancelled)
-            # If lots of cancels and no trades -> 1.0 (High Spoofing)
-            # If all reductions are trades -> 0.0 (No Spoofing)
+            # Normalize by total volume
+            spoofing_score = (bid_spoof_vol + ask_spoof_vol) / (total_vol + 1e-5)
+            spoofing_score = np.log1p(spoofing_score) # Log scale
             
-            bid_spoof = bid_cancel / (bid_cancel + total_bid_trade + 1e-5)
-            ask_spoof = ask_cancel / (ask_cancel + total_ask_trade + 1e-5)
+            # 4. Iceberg Indicator (Replenishment Count at BBO)
+            # Get current BBO
+            best_bid = bids[0][0] if len(bids) > 0 else 0
+            best_ask = asks[0][0] if len(asks) > 0 else 0
             
-            spoofing_score = (bid_spoof + ask_spoof) / 2.0
+            bid_iceberg = self.bid_levels[best_bid]['replenish_count']
+            ask_iceberg = self.ask_levels[best_ask]['replenish_count']
             
-            # 4. Iceberg Indicator (Placeholder for now, or simple volume/price impact)
-            # We can use the ratio of Trade Vol / Price Change from the buffer
-            price_change = 0.0
-            if len(trade_buffer_list) > 1:
-                price_change = abs(trade_buffer_list[-1]['price'] - trade_buffer_list[0]['price'])
-            
-            absorption = total_vol / (price_change + 1e-8)
-            iceberg_score = np.log1p(absorption) if total_vol > 0 else 0.0
+            iceberg_score = float(bid_iceberg + ask_iceberg)
             
             return np.array([ofi, bid_gini, ask_gini, spoofing_score, iceberg_score], dtype=np.float32)
 

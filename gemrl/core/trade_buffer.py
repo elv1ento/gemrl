@@ -38,12 +38,18 @@ class TradeBuffer:
     def get_recent_trades(self, window_ms: int = 1000) -> List[Dict]:
         """
         Get trades that occurred within the last window_ms milliseconds.
+        Uses the timestamp of the LATEST trade in the buffer as the reference 'current_time'.
         """
-        current_time = int(time.time() * 1000)
-        cutoff_time = current_time - window_ms
-        
         recent_trades = []
         with self.lock:
+            if not self.trades:
+                return []
+                
+            # Use the latest trade's time as the reference point
+            # This ensures we are consistent with server time
+            current_time = self.trades[-1]['time']
+            cutoff_time = current_time - window_ms
+            
             # Iterate backwards
             for trade in reversed(self.trades):
                 if trade['time'] < cutoff_time:

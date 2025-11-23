@@ -24,6 +24,9 @@ class TradingEnv(gym.Env):
         self.position = 0.0 # Positive for Long, Negative for Short
         self.entry_price = 0.0
         
+        # Fee Config (Binance Futures Taker Fee: 0.04% approx)
+        self.taker_fee = 0.0004
+        
         # Action Space: 0: Hold, 1: Buy (Long), 2: Sell (Short), 3: Close
         self.action_space = spaces.Discrete(4)
         
@@ -78,7 +81,12 @@ class TradingEnv(gym.Env):
             self._close_position(price=best_bid if self.position > 0 else best_ask)
             
         current_net_worth = self._calculate_net_worth(mid_price)
+        
+        # Reward = Change in Net Worth (includes fees paid)
         reward = current_net_worth - prev_net_worth
+        
+        # Penalize holding if no profit (optional, to encourage activity or closing)
+        # For now, we rely on fees to discourage spamming and PnL to encourage profit.
         
         terminated = self.current_step >= self.max_steps or current_net_worth <= 0
         truncated = False
@@ -94,10 +102,11 @@ class TradingEnv(gym.Env):
     def _open_position(self, side: str, price: float, quantity: float = 1.0):
         # Simple fixed quantity for now
         if self.position != 0:
-            return # Already have a position, ignore or add (pyramiding not implemented yet)
+            return # Already have a position
             
         cost = price * quantity
-        # Fee calculation could go here
+        fee = cost * self.taker_fee
+        self.balance -= fee # Deduct fee immediately
         
         if side == 'long':
             self.position = quantity
@@ -112,12 +121,18 @@ class TradingEnv(gym.Env):
             
         # PnL = (Exit - Entry) * Side * Qty
         pnl = (price - self.entry_price) * self.position
-        self.balance += pnl
+        
+        cost = price * abs(self.position)
+        fee = cost * self.taker_fee
+        
+        self.balance += pnl - fee # Add PnL and deduct fee
         self.position = 0.0
         self.entry_price = 0.0
 
     def _calculate_net_worth(self, current_price: float) -> float:
         unrealized_pnl = (current_price - self.entry_price) * self.position if self.position != 0 else 0
+        # Note: We don't deduct exit fee here for unrealized, but we could to be stricter.
+        # Standard practice is usually just PnL.
         return self.balance + unrealized_pnl
 
     def _get_observation(self):
