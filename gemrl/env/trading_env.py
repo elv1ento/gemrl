@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 class TradingEnv(gym.Env):
     metadata = {'render.modes': ['human']}
 
-    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0, max_steps: int = 10000, step_interval: float = 0.1):
+    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0, max_steps: int = 10000, step_interval: float = 0.1, real_time: bool = True):
         super(TradingEnv, self).__init__()
         
         self.connector = connector
@@ -41,6 +41,7 @@ class TradingEnv(gym.Env):
         
         self.max_steps = max_steps
         self.step_interval = step_interval
+        self.real_time = real_time
         self.current_step = 0
 
     def reset(self, seed=None, options=None):
@@ -57,8 +58,8 @@ class TradingEnv(gym.Env):
         return self._get_observation(), {}
 
     def step(self, action):
-        # Throttle to match market frequency
-        if self.step_interval > 0:
+        # Throttle to match market frequency (only if real_time)
+        if self.real_time and self.step_interval > 0:
             time.sleep(self.step_interval)
             
         self.current_step += 1
