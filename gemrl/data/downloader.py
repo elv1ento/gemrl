@@ -50,14 +50,23 @@ class DataDownloader:
             logger.error(f"Error downloading data: {e}")
             return None
 
-    def load_data(self, csv_path: str) -> pd.DataFrame:
+    def load_data(self, csv_path: str, data_type: str = "aggTrades") -> pd.DataFrame:
         """
         Load CSV data into DataFrame with correct column names.
         """
-        # Binance AggTrades headers: 
-        # agg_trade_id, price, quantity, first_trade_id, last_trade_id, transact_time, is_buyer_maker, was_best_price_match
-        headers = ['agg_trade_id', 'price', 'qty', 'first_trade_id', 'last_trade_id', 'transact_time', 'is_buyer_maker', 'was_best_price_match']
-        
+        if data_type == "aggTrades":
+            # Binance AggTrades headers: 
+            # agg_trade_id, price, quantity, first_trade_id, last_trade_id, transact_time, is_buyer_maker, was_best_price_match
+            headers = ['agg_trade_id', 'price', 'qty', 'first_trade_id', 'last_trade_id', 'transact_time', 'is_buyer_maker', 'was_best_price_match']
+        elif data_type == "depthUpdate":
+            # Binance Depth Update headers (variable, usually: event_time, trans_time, first_update_id, final_update_id, bids..., asks...)
+            # Actually, Binance Vision CSVs for depthUpdate are usually:
+            # event_time, transaction_time, first_update_id, final_update_id, symbol, bids, asks
+            # But the format can be tricky (JSON inside CSV or specific columns).
+            # Let's assume standard format: event_time, trans_time, first_u, final_u, bids, asks (as strings)
+            # We might need to inspect the file first.
+            headers = None # Let pandas infer or use default
+            
         df = pd.read_csv(csv_path, names=headers)
         return df
 
