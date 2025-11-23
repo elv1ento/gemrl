@@ -16,7 +16,7 @@ class TradingEnv(gym.Env):
         super(TradingEnv, self).__init__()
         
         self.connector = connector
-        self.microstructure = MicrostructureAnalyzer(connector.orderbook, connector.trade_buffer)
+        self.microstructure = MicrostructureAnalyzer()
         self.initial_balance = initial_balance
         self.balance = initial_balance
         self.position = 0.0 # Positive for Long, Negative for Short
@@ -28,10 +28,10 @@ class TradingEnv(gym.Env):
         # Observation Space: 
         # Top 20 bids (P, Q) + Top 20 asks (P, Q) = 80
         # Account: [Position, Balance, UnrealizedPnL] = 3
-        # Microstructure: [OFI, BidGini, AskGini] = 3
-        # Total = 86
+        # Microstructure: [OFI, BidGini, AskGini, Spoofing, Iceberg] = 5
+        # Total = 88
         self.depth_level = 20
-        self.obs_dim = (self.depth_level * 4) + 3 + 3
+        self.obs_dim = (self.depth_level * 4) + 3 + 5
         self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32)
         
         self.max_steps = 10000
@@ -124,13 +124,14 @@ class TradingEnv(gym.Env):
         unrealized_pnl = (mid_price - self.entry_price) * self.position if self.position != 0 else 0
         
         # Microstructure Features
-        ofi = self.microstructure.get_order_flow_imbalance(window_ms=1000)
-        bid_gini, ask_gini = self.microstructure.get_liquidity_density()
+        # We need to pass the recent trades to the analyzer
+        recent_trades = self.connector.trade_buffer.get_recent_trades(window_ms=1000)
+        micro_features = self.microstructure.calculate_features(self.connector.orderbook, recent_trades)
         
         state = np.concatenate([
             bids_flat, 
             asks_flat, 
             np.array([self.position, self.balance, unrealized_pnl]),
-            np.array([ofi, bid_gini, ask_gini])
+            micro_features
         ])
         return state.astype(np.float32)

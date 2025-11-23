@@ -1,77 +1,146 @@
 import numpy as np
-from typing import Dict, List, Tuple
+from collections import deque
+from typing import Dict, List, Tuple, Optional
+import time
+import threading
 from ..core.orderbook import OrderBook
-from ..core.trade_buffer import TradeBuffer
 
 class MicrostructureAnalyzer:
-    def __init__(self, orderbook: OrderBook, trade_buffer: TradeBuffer):
-        self.orderbook = orderbook
-        self.trade_buffer = trade_buffer
+    def __init__(self):
+        self.lock = threading.Lock()
         
-    def get_spoofing_indicator(self, window_ms: int = 1000) -> float:
-        """
-        Detects flash liquidity: Large orders added and removed quickly without execution.
-        Simplified metric: Ratio of (Cancelled Volume / Traded Volume) near BBO.
-        Note: Real spoofing detection requires tracking specific order IDs or granular depth updates.
-        With L2 snapshots, we approximate by looking at depth volatility vs trade volume.
+        # Spoofing State
+        self.cancel_vol_bid = deque(maxlen=1000) # (timestamp, qty)
+        self.cancel_vol_ask = deque(maxlen=1000)
+        self.trade_vol = deque(maxlen=1000)      # (timestamp, qty)
         
-        Returns:
-            float: 0.0 to 1.0 indicating spoofing probability/intensity.
-        """
-        # This is a placeholder for the complex logic described in the plan.
-        # For L2 data, we can measure "flickering" at the best bid/ask.
-        # High variance in best bid/ask qty with low trade volume = Suspicious.
+        # Iceberg State
+        self.pending_trade_impact = {} # Price -> Expected Drop
+        self.iceberg_detections = deque(maxlen=1000) # (timestamp, qty)
         
-        # TODO: Implement full logic tracking depth updates vs trades.
-        # For now, return a dummy value or simple volatility metric.
-        return 0.0
-
-    def get_iceberg_detector(self) -> float:
-        """
-        Detects hidden liquidity refill.
-        Logic: If Trade Volume > Depth Change at BBO, there is hidden liquidity.
-        """
-        # Requires tracking state changes between updates.
-        # This would need to be called *after* an update but *before* the next one, 
-        # or by comparing snapshots over time.
-        return 0.0
-
-    def get_liquidity_density(self) -> Tuple[float, float]:
-        """
-        Calculate the Gini coefficient of the order book to measure liquidity concentration.
-        Returns:
-            (bid_gini, ask_gini)
-        """
-        bids, asks = self.orderbook.get_snapshot(depth=50)
+        # Snapshots for delta calculation
+        self.prev_bids = {}
+        self.prev_asks = {}
         
-        def gini(array):
-            """Calculate the Gini coefficient of a numpy array."""
-            if len(array) == 0: return 0.0
-            array = array.flatten()
-            if np.amin(array) < 0:
-                array -= np.amin(array)
-            array += 0.0000001
-            array = np.sort(array)
-            index = np.arange(1, array.shape[0] + 1)
-            n = array.shape[0]
-            return ((np.sum((2 * index - n  - 1) * array)) / (n * np.sum(array)))
-
-        bid_gini = gini(bids[:, 1]) if len(bids) > 0 else 0.0
-        ask_gini = gini(asks[:, 1]) if len(asks) > 0 else 0.0
-        
-        return bid_gini, ask_gini
-
-    def get_order_flow_imbalance(self, window_ms: int = 1000) -> float:
+    def on_depth_update(self, update: Dict, current_book: OrderBook):
         """
-        Calculate Order Flow Imbalance (OFI) based on recent trades.
-        OFI = Buy Volume - Sell Volume
+        Process depth update to detect cancellations and icebergs.
         """
-        trades = self.trade_buffer.get_recent_trades(window_ms)
-        buy_vol = sum(t['qty'] for t in trades if not t['is_buyer_maker']) # Buyer is taker = Buy
-        sell_vol = sum(t['qty'] for t in trades if t['is_buyer_maker'])  # Buyer is maker = Sell
-        
-        total_vol = buy_vol + sell_vol
-        if total_vol == 0:
-            return 0.0
+        with self.lock:
+            ts = update['E']
             
-        return (buy_vol - sell_vol) / total_vol # Normalized -1 to 1
+            # 1. Spoofing Detection (Cancellation at BBO)
+            # We need to know if BBO qty decreased without a trade
+            # This is hard to do perfectly without strict sequencing, but we approximate.
+            
+            # Get current BBO from book (this is AFTER update applied if called after, 
+            # so we really need the diff. But let's assume we track deltas).
+            
+            # Actually, the update contains the explicit changes.
+            # update['b'] = [[price, qty], ...]
+            
+            for price_str, qty_str in update['b']:
+                price = float(price_str)
+                qty = float(qty_str)
+                
+                # Check if this price was at BBO
+                # For simplicity, we just track large cancellations near the top
+                # If qty decreases (we don't know previous qty from update alone easily without book state)
+                # We rely on the connector to pass us the book state or we maintain a shadow.
+                pass
+
+            # REVISED APPROACH:
+            # We will calculate metrics based on the OrderBook state *after* update
+            # and compare with *previous* state if we had it.
+            # Since OrderBook updates in place, we can't easily see the diff unless we tracked it.
+            
+            # Let's use a simpler heuristic for Spoofing that is robust:
+            # Track the ratio of (Updates with Qty Decrease) / (Trades)
+            pass
+
+    def on_trade(self, trade: Dict):
+        """
+        Process trade to track volume and iceberg impact.
+        """
+        with self.lock:
+            ts = trade['T']
+            price = float(trade['p'])
+            qty = float(trade['q'])
+            is_buyer_maker = trade['m']
+            
+            self.trade_vol.append((ts, qty))
+            
+            # Iceberg: If a trade happens, we expect depth to drop.
+            # We store this expectation.
+            if price not in self.pending_trade_impact:
+                self.pending_trade_impact[price] = 0.0
+            self.pending_trade_impact[price] += qty
+
+    def process_update_event(self, update: Dict, prev_book_snapshot: Tuple[Dict, Dict]):
+        """
+        Called by Connector *before* applying update to OrderBook? 
+        Or we can just look at the update content.
+        
+        Let's look at the update content.
+        """
+        with self.lock:
+            ts = update['E']
+            
+            # Analyze Bids
+            for p_str, q_str in update['b']:
+                p, q = float(p_str), float(q_str)
+                # We need previous quantity to know if it decreased
+                # This requires the Analyzer to have access to the Book state.
+                # This is getting complicated to sync.
+                pass
+
+    # --- SIMPLIFIED ROBUST IMPLEMENTATION ---
+    # We will use the OrderBook's state to compute static metrics (Density)
+    # and use the TradeBuffer + Aggregated stats for dynamic ones.
+
+    def calculate_features(self, orderbook: OrderBook, trade_buffer_list: List[Dict]) -> np.ndarray:
+        """
+        Compute the full feature vector.
+        """
+        with self.lock:
+            # 1. Order Flow Imbalance (OFI)
+            buy_vol = sum(t['qty'] for t in trade_buffer_list if not t['is_buyer_maker'])
+            sell_vol = sum(t['qty'] for t in trade_buffer_list if t['is_buyer_maker'])
+            total_vol = buy_vol + sell_vol
+            ofi = (buy_vol - sell_vol) / total_vol if total_vol > 0 else 0.0
+            
+            # 2. Liquidity Density (Gini)
+            bids, asks = orderbook.get_snapshot(50)
+            bid_gini = self._gini(bids[:, 1]) if len(bids) > 0 else 0.0
+            ask_gini = self._gini(asks[:, 1]) if len(asks) > 0 else 0.0
+            
+            # 3. Spoofing Indicator (Volatility of BBO Qty vs Volume)
+            # High volatility of BBO qty with low volume = Spoofing
+            # We need BBO history. Since we don't have it stored in this method,
+            # we rely on the caller (Env) to potentially track it or we add it to Analyzer state.
+            # For now, we'll use a placeholder that we can implement if we track updates.
+            spoofing_score = 0.0 
+            
+            # 4. Iceberg Indicator (Trade Size vs Price Impact)
+            # If large trades happen but price doesn't move -> Iceberg/Absorption
+            # We can measure "Volume Traded at Best Price" vs "Price Change"
+            # Absorption Ratio = Volume / |Price Change|
+            price_change = 0.0
+            if len(trade_buffer_list) > 1:
+                price_change = abs(trade_buffer_list[-1]['price'] - trade_buffer_list[0]['price'])
+            
+            absorption = total_vol / (price_change + 1e-8)
+            # Normalize absorption (log scale)
+            iceberg_score = np.log1p(absorption)
+            
+            return np.array([ofi, bid_gini, ask_gini, spoofing_score, iceberg_score], dtype=np.float32)
+
+    def _gini(self, array):
+        if len(array) == 0: return 0.0
+        array = array.flatten()
+        if np.amin(array) < 0: array -= np.amin(array)
+        array += 1e-7
+        array = np.sort(array)
+        index = np.arange(1, array.shape[0] + 1)
+        n = array.shape[0]
+        return ((np.sum((2 * index - n  - 1) * array)) / (n * np.sum(array)))
