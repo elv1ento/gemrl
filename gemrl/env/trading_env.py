@@ -7,13 +7,14 @@ import time
 
 from ..connector.binance_client import BinanceConnector
 from ..features.microstructure import MicrostructureAnalyzer
+from ..utils.metrics_logger import MetricsLogger
 
 logger = logging.getLogger(__name__)
 
 class TradingEnv(gym.Env):
     metadata = {'render.modes': ['human']}
 
-    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0, max_steps: int = 10000, step_interval: float = 0.1, real_time: bool = True):
+    def __init__(self, connector: BinanceConnector, initial_balance: float = 1000.0, max_steps: int = 10000, step_interval: float = 0.1, real_time: bool = True, metrics_logger: Optional[MetricsLogger] = None):
         super(TradingEnv, self).__init__()
 
         self.connector = connector
@@ -30,6 +31,9 @@ class TradingEnv(gym.Env):
         # Reward shaping parameters
         self.position_risk_penalty = 0.0001  # Penalty per unit position per step
         self.holding_cost = 0.00005  # Cost of holding position per step
+
+        # Metrics logger (optional)
+        self.metrics_logger = metrics_logger
 
         # Action Space: 0: Hold, 1: Buy (Long), 2: Sell (Short), 3: Close
         self.action_space = spaces.Discrete(4)
@@ -62,6 +66,10 @@ class TradingEnv(gym.Env):
         # Wait for connector to be ready
         while not self.connector.orderbook.ready:
             time.sleep(1)
+
+        # Log episode start
+        if self.metrics_logger:
+            self.metrics_logger.start_episode(self.initial_balance)
 
         return self._get_observation(), {}
 
@@ -104,6 +112,35 @@ class TradingEnv(gym.Env):
             'step': self.current_step,
             'balance': self.balance
         }
+
+        # Log step metrics
+        if self.metrics_logger:
+            # Calculate realized PnL for this step
+            realized_pnl = self.balance - balance_before
+
+            # Get microstructure features
+            recent_trades = self.connector.trade_buffer.get_recent_trades(window_ms=1000)
+            micro_features = self.microstructure.calculate_features(self.connector.orderbook, recent_trades)
+
+            step_metrics = {
+                'step': self.current_step,
+                'action': action,
+                'reward': reward,
+                'balance': self.balance,
+                'position': self.position,
+                'net_worth': current_net_worth,
+                'mid_price': mid_price,
+                'best_bid': best_bid,
+                'best_ask': best_ask,
+                'realized_pnl': realized_pnl,
+                'ofi': micro_features[0],
+                'spoofing_score': micro_features[3] if len(micro_features) > 3 else 0.0
+            }
+            self.metrics_logger.log_step(step_metrics)
+
+        # Log episode end
+        if terminated and self.metrics_logger:
+            self.metrics_logger.end_episode(self.balance, current_net_worth)
 
         return self._get_observation(), reward, terminated, truncated, info
 
